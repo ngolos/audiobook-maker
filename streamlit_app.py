@@ -162,8 +162,18 @@ async def text_to_mp3(text, voice, progress_bar, offset=0):
 
     return buffer.getvalue()
 
+PREVIEW_TEXTS = {
+    "en": "Hello! This is a preview of the selected voice. I will be reading your audiobook in this tone and style.",
+    "de": "Hallo! Dies ist eine Vorschau der ausgewählten Stimme. Ich werde Ihr Hörbuch in diesem Ton vorlesen.",
+    "ru": "Привет! Это предварительный просмотр выбранного голоса. Я буду читать вашу аудиокнигу именно так.",
+}
+
+def get_preview_text(voice_code):
+    lang = voice_code[:2].lower()
+    return PREVIEW_TEXTS.get(lang, PREVIEW_TEXTS["en"])
+
 async def generate_preview(voice):
-    preview_text = "Hello! This is a preview of the selected voice. I will be reading your audiobook in this tone and style."
+    preview_text = get_preview_text(voice)
     buffer = BytesIO()
     comm = edge_tts.Communicate(preview_text, voice)
     async for data in comm.stream():
