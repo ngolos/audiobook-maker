@@ -8,6 +8,9 @@ import hashlib
 import aiohttp
 from pathlib import Path
 from io import BytesIO
+from zipfile import ZipFile
+from pdfminer.pdftypes import resolve1
+from pdfminer.psparser import PSLiteral, literal_name
 
 logging.getLogger("pdfminer").setLevel(logging.ERROR)
 
@@ -130,16 +133,66 @@ st.markdown("<p style='text-align:center; color:#8a7060'>PDF or TXT → MP3</p>"
 st.markdown("---")
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
-def pdf_to_text(file_bytes):
+def _pdf_pages(file_bytes):
     text_parts = []
     with pdfplumber.open(BytesIO(file_bytes)) as pdf:
         total = len(pdf.pages)
         bar   = st.progress(0, text="Extracting text from PDF...")
         for i, page in enumerate(pdf.pages, 1):
-            text_parts.append(page.extract_text() or "")
-            text_parts.append("\n\n")
+            text_parts.append((page.extract_text() or "") + "\n\n")
             bar.progress(int(i / total * 40), text=f"Extracting page {i}/{total}...")
-    return "".join(text_parts), bar
+        bookmarks = []
+        try:
+            page_numbers = {page.page_obj.pageid: index for index, page in enumerate(pdf.pages)}
+            for level, title, dest, action, _ in pdf.doc.get_outlines():
+                if dest is None and action is not None:
+                    action = resolve1(action)
+                    if literal_name(action.get("S")) != "GoTo":
+                        continue
+                    dest = action.get("D")
+                if isinstance(dest, PSLiteral):
+                    dest = literal_name(dest)
+                if isinstance(dest, (str, bytes)):
+                    dest = pdf.doc.get_dest(dest)
+                dest = resolve1(dest)
+                if isinstance(dest, dict):
+                    dest = resolve1(dest.get("D"))
+                if not isinstance(dest, (list, tuple)) or not dest:
+                    continue
+                page = page_numbers.get(getattr(dest[0], "objid", None))
+                if page is not None:
+                    bookmarks.append((level, str(title), page))
+        except Exception:
+            # Missing or malformed optional bookmarks must not prevent text conversion.
+            bookmarks = []
+    return text_parts, bookmarks, bar
+
+def pdf_to_text(file_bytes):
+    pages, _, bar = _pdf_pages(file_bytes)
+    return "".join(pages), bar
+
+def pdf_to_chapters(file_bytes):
+    pages, bookmarks, bar = _pdf_pages(file_bytes)
+    if bookmarks:
+        level = min(item[0] for item in bookmarks)
+        entries = sorted((page, title) for depth, title, page in bookmarks if depth == level)
+        unique = {}
+        for page, title in entries:
+            unique.setdefault(page, title)
+        entries = list(unique.items())
+        if len(entries) > 1:
+            if entries[0][0] > 0:
+                opening = "".join(pages[:entries[0][0]])
+                if opening.strip():
+                    entries.insert(0, (0, "Opening pages"))
+                else:
+                    entries[0] = (0, entries[0][1])
+            sections = [(title, "".join(pages[start:entries[i+1][0] if i+1 < len(entries) else len(pages)]))
+                        for i, (start, title) in enumerate(entries)]
+            readable = [(title, content) for title, content in sections if content.strip()]
+            if readable:
+                return readable, bar
+    return split_chapters("".join(pages)), bar
 
 def split_text(text):
     text = re.sub(r"\s+", " ", text).strip()
@@ -159,6 +212,55 @@ def split_text(text):
         text = text[end:].strip()
     return chunks
 
+def split_chapters(text):
+    """Split explicit chapter headings, retaining all source text in order."""
+    lines = text.splitlines(keepends=True)
+    chapter = re.compile(r"^(?:chapter|глава|kapitel)\s+(?:\d+|[ivxlcdm]+)(?:\s*[:.\-—–]\s*\S.*)?$", re.I)
+    closing = re.compile(r"^(?:conclusion|заключение|afterword|послесловие|эпилог|acknowledg(?:e)?ments|благодарности|notes(?: and references)?|references|примечания(?: и ссылки)?|appendix|приложение|about the author|об авторе)(?:\s*[:—–-]\s*.*)?$", re.I)
+    part = re.compile(r"^(?:part|teil|часть)\s+(?:[ivxlcdm]+|\d+|one|two|three|four|первая|вторая|третья|четв[её]ртая)\b", re.I)
+    starts = []
+    found_chapter = False
+    for i, line in enumerate(lines):
+        title = line.strip()
+        if len(title) > 120 or re.search(r"[.·…]{2,}\s*\d+\s*$", title):
+            continue
+        if chapter.fullmatch(title):
+            found_chapter = True
+            start = i
+            for j in range(max(0, i-3), i):
+                if part.match(lines[j].strip()) and (not starts or j > starts[-1][0]):
+                    start = j
+                    break
+            starts.append((start, title))
+        elif found_chapter and closing.fullmatch(title):
+            starts.append((i, title))
+    if not found_chapter:
+        return [("Audiobook", text)]
+    if starts[0][0] > 0:
+        opening = "Opening pages"
+        for line in lines[:starts[0][0]]:
+            if re.fullmatch(r"foreword|preface|introduction|предисловие|введение|vorwort|einleitung", line.strip(), re.I):
+                opening = line.strip()
+                break
+        if "".join(lines[:starts[0][0]]).strip():
+            starts.insert(0, (0, opening))
+        else:
+            starts[0] = (0, starts[0][1])
+    return [(title, "".join(lines[start:starts[i+1][0] if i+1 < len(starts) else len(lines)]))
+            for i, (start, title) in enumerate(starts)]
+
+def chapter_filename(index, title):
+    title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", title)
+    title = re.sub(r"\s+", " ", title).strip(" .")[:100] or "Chapter"
+    return f"{index:02d}_{title}.mp3"
+
+def chapters_zip(outputs):
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        for index, (title, audio) in enumerate(outputs, 1):
+            archive.writestr(chapter_filename(index, title), audio)
+    return buffer.getvalue()
+
 async def speech_segment(text, voice):
     for attempt in range(5):
         buffer = BytesIO()
@@ -177,10 +279,10 @@ async def speech_segment(text, voice):
                 raise
             await asyncio.sleep(2 * (attempt + 1))
 
-async def text_to_mp3(text, voice, progress_bar, offset=0, chunk_cache=None):
+async def text_to_mp3(text, voice, progress_bar, offset=0, chunk_cache=None, end=100):
     chunks    = split_text(text)
     total     = len(chunks)
-    remaining = 100 - offset
+    remaining = end - offset
     buffer    = BytesIO()
     cache = chunk_cache if chunk_cache is not None else {}
 
@@ -212,6 +314,7 @@ async def generate_preview(voice):
 # ── Voice selector ────────────────────────────────────────────────────────────
 voice_label = st.selectbox("🎙️ Voice", list(VOICES.keys()))
 voice       = VOICES[voice_label]
+output_mode = st.radio("Output", ["Chapter MP3s", "Single MP3"], horizontal=True)
 
 col1, col2 = st.columns([1, 3])
 with col1:
@@ -230,7 +333,7 @@ tab_pdf, tab_txt = st.tabs(["  📄 PDF → MP3  ", "  📝 TXT → MP3  "])
 
 def convert_and_download(uploaded, kind):
     data = uploaded.getvalue()
-    job = hashlib.sha256(data + voice.encode("utf-8") + kind.encode()).hexdigest()
+    job = hashlib.sha256(data + voice.encode("utf-8") + kind.encode() + output_mode.encode()).hexdigest()
     state_key = f"audiobook_{kind}"
     # Keep only the current upload/voice result, rather than accumulating books in memory.
     if st.session_state.get(state_key, {}).get("job") != job:
@@ -247,15 +350,43 @@ def convert_and_download(uploaded, kind):
             st.error("The file contains no readable text.")
             return
         st.info(f"📄 {len(text):,} characters — {len(split_text(text))} chunks")
-    label = "Resume conversion" if state["parts"] and "audio" not in state else f"▶  Convert {kind.upper()} to Audiobook"
+    if kind == "txt" and output_mode == "Chapter MP3s":
+        state["sections"] = split_chapters(text)
+    if state.get("sections") and output_mode == "Chapter MP3s":
+        with st.expander(f"Detected sections ({len(state['sections'])})"):
+            for index, (title, _) in enumerate(state["sections"], 1):
+                st.write(f"{index}. {title}")
+        if len(state["sections"]) == 1:
+            st.caption("No chapter headings found. The text will be saved as one section.")
+    complete = "audio" in state or "outputs" in state
+    label = "Resume conversion" if state["parts"] and not complete else f"▶  Convert {kind.upper()} to Audiobook"
     if st.button(label, key=f"btn_{kind}"):
         try:
             bar = st.progress(0, text="Starting...")
             if kind == "pdf":
-                text, bar = pdf_to_text(data)
+                if output_mode == "Chapter MP3s":
+                    sections, bar = pdf_to_chapters(data)
+                else:
+                    text, bar = pdf_to_text(data)
             with st.spinner("Generating narration..."):
-                state["audio"] = asyncio.run(text_to_mp3(text, voice, bar,
-                    offset=40 if kind == "pdf" else 0, chunk_cache=state["parts"]))
+                if output_mode == "Chapter MP3s":
+                    if kind != "pdf":
+                        sections = split_chapters(text)
+                    state["sections"] = sections
+                    outputs = []
+                    start_progress = 40 if kind == "pdf" else 0
+                    for index, (title, section) in enumerate(sections, 1):
+                        st.write(f"Chapter {index}/{len(sections)}: {title}")
+                        audio = asyncio.run(text_to_mp3(section, voice, bar,
+                            offset=start_progress + int((index-1) / len(sections) * (100-start_progress)),
+                            end=start_progress + int(index / len(sections) * (100-start_progress)),
+                            chunk_cache=state["parts"]))
+                        outputs.append((title, audio))
+                    state["zip"] = chapters_zip(outputs)
+                    state["outputs"] = outputs
+                else:
+                    state["audio"] = asyncio.run(text_to_mp3(text, voice, bar,
+                        offset=40 if kind == "pdf" else 0, chunk_cache=state["parts"]))
             state["parts"].clear()
             bar.progress(100, text="✅ Done!")
         except Exception as exc:
@@ -265,6 +396,16 @@ def convert_and_download(uploaded, kind):
         st.success("🎧 Your audiobook is ready!")
         st.download_button(label=f"⬇️  Download {out_name}", data=state["audio"],
                            file_name=out_name, mime="audio/mpeg", key=f"download_{kind}")
+    if "outputs" in state:
+        st.success(f"🎧 {len(state['outputs'])} audio files are ready!")
+        st.download_button("⬇️ Download all chapters as ZIP", data=state["zip"],
+                           file_name=Path(uploaded.name).stem + "_chapters.zip",
+                           mime="application/zip", key=f"download_zip_{kind}")
+        with st.expander("Download individual chapters"):
+            for index, (title, audio) in enumerate(state["outputs"], 1):
+                st.download_button(f"⬇️ {index:02d}. {title}", data=audio,
+                    file_name=chapter_filename(index, title), mime="audio/mpeg",
+                    key=f"download_{kind}_{index}")
 
 # ── PDF Tab ───────────────────────────────────────────────────────────────────
 with tab_pdf:

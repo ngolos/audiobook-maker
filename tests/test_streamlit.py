@@ -33,6 +33,7 @@ class StreamlitTests(unittest.TestCase):
         with patch.object(streamlit, "file_uploader", side_effect=uploader("\ufeffПривет, мир.".encode("utf-8"))), patch.object(edge_tts, "Communicate", Speech):
             at = AppTest.from_file(str(APP)).run()
             self.assertFalse(at.exception)
+            at.radio[0].set_value("Single MP3").run()
             at.button(key="btn_txt").click().run()
             self.assertFalse(at.exception)
             self.assertEqual(len(at.get("download_button")), 1)
@@ -40,6 +41,16 @@ class StreamlitTests(unittest.TestCase):
             self.assertEqual(len(at.get("download_button")), 1)
             at.selectbox[0].select("Svetlana (RU Female)").run()
             self.assertEqual(len(at.get("download_button")), 0)
+
+    def test_chapter_zip_and_individual_downloads_survive_rerun(self):
+        text = "Вступление.\nГЛАВА 1\nПервая глава.\nГЛАВА 2\nВторая глава.\n"
+        with patch.object(streamlit, "file_uploader", side_effect=uploader(text.encode("utf-8"))), patch.object(edge_tts, "Communicate", Speech):
+            at = AppTest.from_file(str(APP)).run()
+            at.button(key="btn_txt").click().run()
+            self.assertFalse(at.exception)
+            self.assertEqual(len(at.get("download_button")), 4)
+            at.run()
+            self.assertEqual(len(at.get("download_button")), 4)
 
     def test_invalid_text_encoding_is_reported_without_crashing(self):
         with patch.object(streamlit, "file_uploader", side_effect=uploader(b"\xff\xfeinvalid")):
