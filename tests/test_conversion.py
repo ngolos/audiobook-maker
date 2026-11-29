@@ -11,6 +11,20 @@ class Progress:
 
 
 class ConversionTests(unittest.TestCase):
+    def test_chapter_progress_stays_within_its_overall_range(self):
+        values = []
+        class Bar:
+            def progress(self, value, **kwargs):
+                values.append(value)
+        class Speech:
+            def __init__(self, *args, **kwargs):
+                pass
+            async def stream(self):
+                yield {"type": "audio", "data": b"audio"}
+        with patch.object(app.edge_tts, "Communicate", Speech):
+            asyncio.run(app.text_to_mp3("A chapter.", "voice", Bar(), offset=40, end=60))
+        self.assertEqual(values, [40, 60])
+
     def test_timeout_is_retried(self):
         attempts = []
 
