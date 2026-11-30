@@ -3,6 +3,7 @@ import json
 import sys
 from pathlib import Path
 from .core import split_chapters
+from .cleaning import clean_page_markers
 
 def extract(source, clean):
     sections=None
@@ -46,13 +47,12 @@ def extract(source, clean):
             except Exception:
                 sections=None
     if clean:
-        import re
-        text=re.sub(r'(?m)^\s*\d{1,4}[ \t]*\r?\n[ \t]*\\?---[ \t]*(?:\r?\n|$)','',text)
+        text=clean_page_markers(text)
     if not text.strip(): raise ValueError('The file contains no readable text. Scanned PDFs need OCR first.')
     if len(text)>1_000_000: raise ValueError('Maximum 1,000,000 text characters.')
     if sections:
         if clean:
-            sections=[(t,re.sub(r'(?m)^\s*\d{1,4}[ \t]*\r?\n[ \t]*\\?---[ \t]*(?:\r?\n|$)','',s)) for t,s in sections]
+            sections=[(t,clean_page_markers(s)) for t,s in sections]
         return sections
     return split_chapters(text)
 
